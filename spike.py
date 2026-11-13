@@ -21,6 +21,12 @@ response = client.messages.create(
     messages=[{"role": "user", "content": "Add 4 & 8"}]
 )
 
+for block in response.content:
+    if block.type == "tool_use":
+        func = REGISTRY[block.name]
+        result = func(**block.input)
+        print(result)
+
 print(response)
 
 print(response.stop_reason)
