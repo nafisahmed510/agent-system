@@ -3,6 +3,8 @@ import inspect
 from fnmatch import fnmatch
 from pathlib import Path
 
+from memory import MemoryStore
+
 REGISTRY = {}
 
 # Python type hint -> JSON Schema type. The model reads the JSON side.
@@ -222,6 +224,42 @@ def list_directory(path: str = ".") -> str:
         else:
             lines.append(f"{entry.name}  ({entry.stat().st_size} bytes)")
     return "\n".join(lines) if lines else "(empty)"
+
+
+# One store, shared by every agent that is given the memory tools. Pointing
+# two agents at the same file is what lets one use what the other learned.
+MEMORY = MemoryStore()
+
+
+@tool
+def remember(fact: str) -> str:
+    """Save a fact to long-term memory, so it survives after this task ends.
+
+    Use it for things worth knowing later: a preference the user states, a
+    decision made, a detail about the project. Write one self-contained fact
+    per call, phrased so it still makes sense read cold in a month - "the user
+    prefers plain English explanations", not "they said yes to that".
+
+    Do not use it for the answer to the current question, or for anything
+    already readable from a file.
+    """
+    memory_id = MEMORY.write(fact, source="agent")
+    return f"Stored as memory {memory_id}."
+
+
+@tool
+def recall(query: str) -> str:
+    """Search long-term memory for facts learned in earlier sessions.
+
+    Matching is by keyword, so search with the words a fact would likely
+    contain rather than a full question: "python version" rather than "what
+    version of python does this use?". If nothing comes back, try fewer or
+    different words before concluding it was never stored.
+    """
+    hits = MEMORY.search(query)
+    if not hits:
+        return f"No memories match '{query}'."
+    return "\n".join(f"[{h['created_at']}] {h['content']}" for h in hits)
 
 
 if __name__ == "__main__":
