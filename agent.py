@@ -1,4 +1,5 @@
-import os
+import sys
+
 from anthropic import Anthropic
 from dotenv import load_dotenv
 from tools import REGISTRY
@@ -8,13 +9,21 @@ client = Anthropic()
 
 MODEL = "claude-haiku-5-5"
 
-system_prompt = "You are a helpful assistant. Use the tools available to you when they help"
+system_prompt = (
+    "You are a helpful assistant working inside a Python project. "
+    "Use the tools available to you when they help. "
+    "If a tool returns an error, read it and try a different approach."
+)
 
-messages = [{"role": "user", "content": "Add 4 and 8, then shout the result"}]
+DEFAULT_TASK = "List the files in the project, then read pyproject.toml and tell me which dependencies are declared."
 
-tool_schemas = []
-for f in REGISTRY.values():
-    tool_schemas.append(f.schema)
+# Pass a task on the command line, or fall back to the default:
+#   python agent.py "read README.md and summarise it"
+task = " ".join(sys.argv[1:]) or DEFAULT_TASK
+
+messages = [{"role": "user", "content": task}]
+
+tool_schemas = [func.schema for func in REGISTRY.values()]
 
 max_steps = 10
 
@@ -22,10 +31,10 @@ for step in range(max_steps):
     print(f"\n--- step {step + 1} ---")
 
     response = client.messages.create(
-        model = MODEL,
-        max_tokens = 1024,
-        system = system_prompt,
-        tools = tool_schemas,
+        model=MODEL,
+        max_tokens=1024,
+        system=system_prompt,
+        tools=tool_schemas,
         messages=messages,
     )
 
@@ -52,15 +61,23 @@ for step in range(max_steps):
         func = REGISTRY[block.name]
         try:
             result = func(**block.input)
+            is_error = False
         except Exception as e:
-            result = f"Tool raised an error: {e}"
+            # The failure goes back to the model as a tool result rather than
+            # raising, so it can read what went wrong and try something else.
+            result = f"{type(e).__name__}: {e}"
+            is_error = True
 
-        print(f"result: {result}")
+        preview = str(result)
+        if len(preview) > 300:
+            preview = preview[:300] + f"... [{len(str(result))} chars total]"
+        print(f"result{' (ERROR)' if is_error else ''}: {preview}")
 
         tool_results.append({
             "type": "tool_result",
             "tool_use_id": block.id,
-            "content": str(result)
+            "content": str(result),
+            "is_error": is_error,
         })
 
     messages.append({"role": "user", "content": tool_results})
