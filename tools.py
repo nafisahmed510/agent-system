@@ -1,5 +1,6 @@
 import typing
 import inspect
+from fnmatch import fnmatch
 from pathlib import Path
 
 REGISTRY = {}
@@ -14,8 +15,36 @@ TYPE_MAP = {
     dict: "object",
 }
 
-# Every file tool is confined to this directory.
+# Relative paths are resolved against the project; this is also the default
+# directory for list_directory.
 PROJECT_ROOT = Path(__file__).resolve().parent
+
+# --- File access policy -------------------------------------------------
+# The agent chooses the paths it reads, so the policy lives here rather than
+# relying on the model to behave. Everything under the home folder is
+# readable except the exclusions below.
+
+HOME = Path.home()
+
+# Directly under the home folder, these are app data rather than your work.
+BLOCKED_TOP_LEVEL = {"Library"}
+
+# Hidden directories hold tool config and credentials (.ssh, .aws, .config,
+# .gnupg, .docker, .kube, ...). Blocked wholesale rather than by name, so a
+# tool invented tomorrow is covered too. Hidden *files* are judged separately,
+# which keeps .gitignore and .python-version readable.
+BLOCK_HIDDEN_DIRS = True
+
+# Secret-bearing filenames, blocked anywhere - including inside this project,
+# where .env holds the Anthropic API key.
+BLOCKED_FILE_PATTERNS = (
+    ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.keystore",
+    "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*",
+    "credentials", "*.kdbx", ".netrc", ".npmrc", ".pypirc", ".htpasswd",
+)
+
+# Scrubbed-by-convention exceptions to the patterns above.
+ALLOWED_FILE_NAMES = {".env.example", ".env.sample", ".env.template"}
 
 # How much of a file read_file will hand back, in characters.
 MAX_READ_CHARS = 20_000
@@ -78,16 +107,56 @@ def tool(func):
 
 
 def _resolve(path: str) -> Path:
-    """Turn a model-supplied path into an absolute path inside PROJECT_ROOT.
+    """Turn a model-supplied path into an absolute path, or refuse it.
 
-    Resolving first, then checking, is what stops '../../.ssh/id_rsa' and
-    symlinks pointing outside the project.
+    A relative path is taken as relative to the project; an absolute path or
+    one starting with ~ is used as given. Resolving comes first so that '../'
+    hops and symlinks are judged by where they actually land, not by how they
+    are spelled.
     """
-    target = (PROJECT_ROOT / path).resolve()
-    if target != PROJECT_ROOT and PROJECT_ROOT not in target.parents:
+    raw = Path(path).expanduser()
+    target = raw if raw.is_absolute() else (PROJECT_ROOT / raw)
+    target = target.resolve()
+
+    # 1. Inside the home folder.
+    if target != HOME and HOME not in target.parents:
         raise ToolError(
-            f"path '{path}' resolves outside the project directory, refusing to touch it"
+            f"path '{path}' resolves to {target}, outside the home folder - refusing"
         )
+
+    parts = target.relative_to(HOME).parts
+    if not parts:
+        return target  # the home folder itself
+
+    # 2. Not app data.
+    if parts[0] in BLOCKED_TOP_LEVEL:
+        raise ToolError(f"path '{path}' is under ~/{parts[0]}, which is off limits")
+
+    # 3. No hidden directories anywhere in the path. Every component except
+    #    the last is a directory by definition; the last one is checked with
+    #    is_dir() so a hidden file still gets to rule 4.
+    if BLOCK_HIDDEN_DIRS:
+        for part in parts[:-1]:
+            if part.startswith("."):
+                raise ToolError(
+                    f"path '{path}' goes through the hidden directory '{part}', "
+                    f"which may hold credentials - refusing"
+                )
+        if parts[-1].startswith(".") and target.is_dir():
+            raise ToolError(
+                f"'{path}' is a hidden directory, which may hold credentials - refusing"
+            )
+
+    # 4. Not a secret-bearing filename.
+    name = parts[-1]
+    if name not in ALLOWED_FILE_NAMES:
+        for pattern in BLOCKED_FILE_PATTERNS:
+            if fnmatch(name, pattern):
+                raise ToolError(
+                    f"'{name}' matches the blocked pattern '{pattern}' - "
+                    f"it may contain a secret, so it is never readable"
+                )
+
     return target
 
 
@@ -101,8 +170,13 @@ def add(a: int, b: int) -> int:
 def read_file(path: str) -> str:
     """Read a UTF-8 text file and return its contents.
 
-    The path is relative to the project root, e.g. "agent.py" or
-    "Claude outputs/ProjectRecap.md".
+    A bare path is relative to the project, e.g. "agent.py" or
+    "Claude outputs/ProjectRecap.md". For anything outside the project, give
+    an absolute path or one starting with ~, e.g. "~/Desktop/notes.txt".
+
+    Anywhere in the home folder is readable. Refused: paths outside the home
+    folder, ~/Library, hidden directories such as .ssh or .aws, and files
+    whose names suggest secrets (.env, *.pem, *.key, id_rsa, credentials).
     """
     target = _resolve(path)
     if not target.exists():
@@ -125,8 +199,13 @@ def read_file(path: str) -> str:
 def list_directory(path: str = ".") -> str:
     """List the files and folders in a directory.
 
-    The path is relative to the project root, and defaults to the root itself.
-    Directories are marked with a trailing slash; files show their size in bytes.
+    A bare path is relative to the project, and the default is the project
+    itself. For anywhere else in the home folder use an absolute path or one
+    starting with ~, e.g. "~/Documents" or "~".
+
+    Directories are marked with a trailing slash; files show their size in
+    bytes. Hidden entries are omitted. Refused: paths outside the home folder,
+    ~/Library, and hidden directories such as .ssh or .aws.
     """
     target = _resolve(path)
     if not target.exists():
