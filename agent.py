@@ -1,86 +1,170 @@
 import sys
+from dataclasses import dataclass
 
 from anthropic import Anthropic
 from dotenv import load_dotenv
-from tools import REGISTRY
+
+import tools as tool_module
 
 load_dotenv()
-client = Anthropic()
 
-MODEL = "claude-haiku-5-5"
+DEFAULT_MODEL = "claude-haiku-5-5"
 
-system_prompt = (
-    "You are a helpful assistant working inside a Python project. "
-    "Use the tools available to you when they help. "
-    "If a tool returns an error, read it and try a different approach."
-)
+
+@dataclass
+class AgentResult:
+    """What one run() call produced.
+
+    ok is False when the agent ran out of steps or the model stopped for a
+    reason other than finishing, so a caller - later, a supervisor - can tell
+    a real answer from a failure without parsing the text.
+    """
+
+    ok: bool
+    output: str
+    steps: int
+    error: str | None = None
+
+
+class Agent:
+    """One agent: a system prompt, a set of tools, and the loop that runs them.
+
+    Each instance is independent, so a supervisor can hold several with
+    different prompts and different slices of the tool set.
+    """
+
+    def __init__(
+        self,
+        name,
+        system_prompt,
+        tools=None,
+        model=DEFAULT_MODEL,
+        max_steps=10,
+        verbose=True,
+        client=None,
+    ):
+        self.name = name
+        self.system_prompt = system_prompt
+        self.model = model
+        self.max_steps = max_steps
+        self.verbose = verbose
+
+        # One client can be shared by every agent; make one if not given.
+        self.client = client or Anthropic()
+
+        # No tools listed means every registered tool. Naming a subset is how
+        # a specialist gets only what its job needs.
+        chosen = list(tool_module.REGISTRY.values()) if tools is None else list(tools)
+        self.tools = {func.schema["name"]: func for func in chosen}
+        self.tool_schemas = [func.schema for func in chosen]
+
+    def _log(self, message):
+        """Print only when verbose. Sub-agents run quiet so the supervisor's
+        output stays readable."""
+        if self.verbose:
+            print(message)
+
+    def _execute(self, block):
+        """Run one tool call and return its tool_result block.
+
+        This never raises. A tool that blows up becomes a result the model can
+        read, which is what lets it recover instead of taking the loop down.
+        """
+        self._log(f"[{self.name}] wants: {block.name}{block.input}")
+
+        func = self.tools.get(block.name)
+        if func is None:
+            # The model asked for a tool this agent wasn't given.
+            result, is_error = f"NoSuchTool: {block.name} is not available to {self.name}", True
+        else:
+            try:
+                result, is_error = func(**block.input), False
+            except Exception as e:
+                result, is_error = f"{type(e).__name__}: {e}", True
+
+        text = str(result)
+        preview = text if len(text) <= 300 else text[:300] + f"... [{len(text)} chars total]"
+        self._log(f"[{self.name}] result{' (ERROR)' if is_error else ''}: {preview}")
+
+        return {
+            "type": "tool_result",
+            "tool_use_id": block.id,
+            "content": text,
+            "is_error": is_error,
+        }
+
+    def run(self, task):
+        """Work on one task until done, and return an AgentResult.
+
+        Each call starts a fresh conversation, so an agent can be reused for
+        unrelated tasks without carrying the last one along.
+        """
+        messages = [{"role": "user", "content": task}]
+
+        for step in range(self.max_steps):
+            self._log(f"\n--- [{self.name}] step {step + 1} ---")
+
+            response = self.client.messages.create(
+                model=self.model,
+                max_tokens=1024,
+                system=self.system_prompt,
+                tools=self.tool_schemas,
+                messages=messages,
+            )
+
+            self._log(f"[{self.name}] stop_reason: {response.stop_reason}")
+
+            if response.stop_reason != "tool_use":
+                text = "".join(b.text for b in response.content if b.type == "text")
+
+                # end_turn is the model finishing. Anything else that isn't a
+                # tool call means it was cut off or declined, so the text is
+                # not a trustworthy answer.
+                if response.stop_reason == "end_turn":
+                    return AgentResult(ok=True, output=text, steps=step + 1)
+                return AgentResult(
+                    ok=False,
+                    output=text,
+                    steps=step + 1,
+                    error=f"stopped on {response.stop_reason}",
+                )
+
+            messages.append({"role": "assistant", "content": response.content})
+
+            # Every result from this turn goes back in ONE user message.
+            # Splitting them teaches the model to stop calling tools in parallel.
+            results = [
+                self._execute(block)
+                for block in response.content
+                if block.type == "tool_use"
+            ]
+            messages.append({"role": "user", "content": results})
+
+        return AgentResult(
+            ok=False,
+            output="",
+            steps=self.max_steps,
+            error=f"hit max_steps ({self.max_steps}) without finishing",
+        )
+
 
 DEFAULT_TASK = "List the files in the project, then read pyproject.toml and tell me which dependencies are declared."
 
-# Pass a task on the command line, or fall back to the default:
-#   python agent.py "read README.md and summarise it"
-task = " ".join(sys.argv[1:]) or DEFAULT_TASK
-
-messages = [{"role": "user", "content": task}]
-
-tool_schemas = [func.schema for func in REGISTRY.values()]
-
-max_steps = 10
-
-for step in range(max_steps):
-    print(f"\n--- step {step + 1} ---")
-
-    response = client.messages.create(
-        model=MODEL,
-        max_tokens=1024,
-        system=system_prompt,
-        tools=tool_schemas,
-        messages=messages,
+if __name__ == "__main__":
+    assistant = Agent(
+        name="assistant",
+        system_prompt=(
+            "You are a helpful assistant working inside a Python project. "
+            "Use the tools available to you when they help. "
+            "If a tool returns an error, read it and try a different approach."
+        ),
     )
 
-    print("stop_reason:", response.stop_reason)
+    result = assistant.run(" ".join(sys.argv[1:]) or DEFAULT_TASK)
 
-    if response.stop_reason != "tool_use":
-        final_text = ""
-        for block in response.content:
-            if block.type == "text":
-                final_text = final_text + block.text
-        print("\nFINAL ANSWER:", final_text)
-        break
-
-    messages.append({"role": "assistant", "content": response.content})
-
-    tool_results = []
-
-    for block in response.content:
-        if block.type != "tool_use":
-            continue
-
-        print(f"model wants: {block.name}{block.input}")
-
-        func = REGISTRY[block.name]
-        try:
-            result = func(**block.input)
-            is_error = False
-        except Exception as e:
-            # The failure goes back to the model as a tool result rather than
-            # raising, so it can read what went wrong and try something else.
-            result = f"{type(e).__name__}: {e}"
-            is_error = True
-
-        preview = str(result)
-        if len(preview) > 300:
-            preview = preview[:300] + f"... [{len(str(result))} chars total]"
-        print(f"result{' (ERROR)' if is_error else ''}: {preview}")
-
-        tool_results.append({
-            "type": "tool_result",
-            "tool_use_id": block.id,
-            "content": str(result),
-            "is_error": is_error,
-        })
-
-    messages.append({"role": "user", "content": tool_results})
-
-else:
-    print("\nGave up: hit max_steps without finishing.")
+    if result.ok:
+        print(f"\nFINAL ANSWER ({result.steps} steps):\n{result.output}")
+    else:
+        print(f"\nFAILED after {result.steps} steps: {result.error}")
+        if result.output:
+            print(f"partial output:\n{result.output}")
