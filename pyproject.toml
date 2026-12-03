@@ -8,3 +8,8 @@ dependencies = [
     "anthropic>=1.8.0",
     "python-dotenv>=1.2.3",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

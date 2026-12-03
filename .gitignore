@@ -23,3 +23,5 @@ traces/
 .DS_Store
 .idea/
 .vscode/
+# local docs, not part of the repo
+Claude outputs/
