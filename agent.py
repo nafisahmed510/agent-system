@@ -10,6 +10,15 @@ load_dotenv()
 
 DEFAULT_MODEL = "claude-haiku-5-5"
 
+# How deep delegation may nest. A supervisor is depth 0, its specialists are
+# depth 1. Without a cap, a supervisor that can reach an agent which can reach
+# back would delegate in a circle until something ran out.
+MAX_DELEGATION_DEPTH = 2
+
+# A sub-agent's answer is pasted into the supervisor's conversation, so a
+# chatty specialist is a cost problem. Cap what crosses the boundary.
+MAX_DELEGATED_OUTPUT = 4000
+
 
 @dataclass
 class AgentResult:
@@ -42,12 +51,14 @@ class Agent:
         max_steps=10,
         verbose=True,
         client=None,
+        depth=0,
     ):
         self.name = name
         self.system_prompt = system_prompt
         self.model = model
         self.max_steps = max_steps
         self.verbose = verbose
+        self.depth = depth
 
         # One client can be shared by every agent; make one if not given.
         self.client = client or Anthropic()
@@ -146,6 +157,47 @@ class Agent:
             steps=self.max_steps,
             error=f"hit max_steps ({self.max_steps}) without finishing",
         )
+
+
+def agent_as_tool(agent, description):
+    """Turn an agent into a tool another agent can call.
+
+    This is the whole orchestration mechanism. A supervisor holding these
+    needs no planner: the loop it already runs does the routing (which tool),
+    the sequencing (one call, then the next, using the first result) and the
+    aggregation (writing the final answer from what came back). Those are the
+    three jobs of a supervisor, and the loop does them for tools already.
+
+    description is the text the supervisor reads to decide where to send a
+    request, so it is the single biggest lever on routing accuracy. State what
+    the specialist can do AND what it cannot.
+    """
+
+    def delegate(task: str) -> str:
+        # Problem 4, loops: depth is capped rather than trusted.
+        if agent.depth >= MAX_DELEGATION_DEPTH:
+            raise tool_module.ToolError(
+                f"delegation too deep (depth {agent.depth}), refusing to call {agent.name}"
+            )
+
+        result = agent.run(task)
+
+        # Problem 3, sub-agent failure: a failure is raised so the loop turns
+        # it into an is_error result. The supervisor then sees what went wrong
+        # and can retry, route elsewhere, or report partial success - rather
+        # than one specialist taking the whole run down.
+        if not result.ok:
+            raise tool_module.ToolError(f"{agent.name} failed: {result.error}")
+
+        # Problem 2, context bloat: what crosses the boundary is capped.
+        output = result.output
+        if len(output) > MAX_DELEGATED_OUTPUT:
+            output = output[:MAX_DELEGATED_OUTPUT] + "\n[truncated]"
+        return output
+
+    delegate.__name__ = f"ask_{agent.name}"
+    delegate.__doc__ = description
+    return tool_module.tool(delegate)
 
 
 DEFAULT_TASK = "List the files in the project, then read pyproject.toml and tell me which dependencies are declared."
